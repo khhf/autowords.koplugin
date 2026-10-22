@@ -38,7 +38,11 @@ end
 package.preload["pluginshare"] = function() return {} end
 
 package.preload["ffi/blitbuffer"] = function()
-    return { COLOR_BLACK = 0 }
+    return {
+        COLOR_BLACK = 0,
+        colorFromString = function(s) return { from = s } end,
+        gray = function(v) return { gray = v } end,
+    }
 end
 
 package.preload["ui/geometry"] = function()
@@ -917,10 +921,15 @@ local function guide_instance(overrides)
     local plugin = new_instance()
     plugin.ui.document = guide_doc(overrides and overrides.doc)
     plugin.ui.view = {
-        highlight = { temp = {}, temp_drawer = "lighten" },
         dialog = {},
         footer_visible = false,
-        view_mode = "page",
+        view_mode = (overrides and overrides.view_mode) or "page",
+        -- ReaderView:registerViewModule(name, widget): the guide draws its
+        -- underline through this documented hook, not through highlight.temp
+        view_modules = {},
+        registerViewModule = function(self, name, widget)
+            self.view_modules[name] = widget
+        end,
     }
     plugin.reading_mode = "sentence"
     plugin.enabled = true
@@ -934,10 +943,11 @@ local function guide_instance(overrides)
     return guide, plugin
 end
 
---- The boxes the guide asked the view to draw.
+--- The bars the guide asked our view module to draw.
 local function view_boxes(plugin)
-    local temp = plugin.ui.view.highlight.temp
-    return temp[next(temp)] or {}
+    local modules = plugin.ui.view.view_modules or {}
+    local underliner = modules.autowords_underline
+    return underliner and underliner.bars or {}
 end
 
 do
@@ -1080,9 +1090,9 @@ do
 
     check("first sentence shown", guide.segment.text, "你好。")
     check("the underline uses that sentence's boxes", guide.last_boxes, 1)
-    check("the underline was handed to the view", #view_boxes(plugin), 1)
-    check("temporary highlight switched to underline",
-        plugin.ui.view.highlight.temp_drawer, "underscore")
+    check("the underline was handed to our view module", #view_boxes(plugin), 1)
+    check_true("the view module was registered",
+        plugin.ui.view.view_modules.autowords_underline ~= nil)
     check("the sentence has its own countdown", #scheduled, 1)
     check("the page was read once", guide.page, 5)
     check("and it knows how many steps it has", #guide.page_sentences, 3)
@@ -1173,7 +1183,7 @@ do
     check("no repaint while the underline is still there", #dirty_calls, 0)
 
     -- KOReader clears the highlight on a page/pos update: then it is redrawn
-    plugin.ui.view.highlight.temp = {}
+    guide.underliner:clear()
     guide:refresh()
     check("repainted once the view cleared it", #dirty_calls, 1)
 end
@@ -1226,6 +1236,56 @@ do
         content:find("getTextFromPositions", 1, true) ~= nil)
     check_true("it records the underline", content:find("underline over", 1, true) ~= nil)
     os.remove(path)
+end
+
+-- 6. the drawing module
+-- ---------------------------------------------------------------------------
+
+do
+    local Underliner = require("autowords_underline")
+    local w = Underliner:new{ color = "#666666", thickness = 2 }
+
+    check("starts empty", w:hasBars(), false)
+    check("no bars, no colour resolved yet", w._color, nil)
+
+    w:setBars({ { x = 10, y = 20, w = 100, h = 16 }, { x = 10, y = 40, w = 60, h = 16 } })
+    check("bars are remembered", #w.bars, 2)
+    check("and reported as present", w:hasBars(), true)
+
+    -- painting: every bar becomes one rectangle just under its line
+    local painted = {}
+    local bb = {
+        paintRect = function(_, x, y, wd, h, color)
+            table.insert(painted, { x = x, y = y, w = wd, h = h, color = color })
+        end,
+    }
+    w:paintTo(bb, 0, 0)
+    check("one rectangle per bar", #painted, 2)
+    check("drawn under the first line", painted[1].y, 36)
+    check("with the bar's width", painted[1].w, 100)
+    check("and the configured thickness", painted[1].h, 2)
+    check_true("with a colour", painted[1].color ~= nil)
+
+    -- the view may be painted at an offset
+    painted = {}
+    w:setBars({ { x = 10, y = 20, w = 50, h = 10 } })
+    w:paintTo(bb, 5, 7)
+    check("offset applied horizontally", painted[1].x, 15)
+    check("offset applied vertically", painted[1].y, 7 + 20 + 10)
+
+    -- an empty bar is skipped instead of painting a zero-width rectangle
+    painted = {}
+    w:setBars({ { x = 0, y = 0, w = 0, h = 10 } })
+    w:paintTo(bb, 0, 0)
+    check("no rectangle for an empty bar", #painted, 0)
+
+    -- clearing stops all drawing
+    w:setBars({ { x = 0, y = 0, w = 10, h = 10 } })
+    w:clear()
+    painted = {}
+    w:paintTo(bb, 0, 0)
+    check("nothing drawn after clear", #painted, 0)
+    check("and it reports no bars", w:hasBars(), false)
 end
 
 -- ---------------------------------------------------------------------------

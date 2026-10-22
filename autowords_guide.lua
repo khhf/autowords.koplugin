@@ -60,7 +60,7 @@ function Guide:new(plugin)
         page_sentences = nil,   -- { { text, boxes, from, to }, ... } of that page
         index = 1,              -- which sentence of the page is current
         segment = nil,          -- the sentence being shown
-        saved_temp_drawer = nil,
+        underliner = nil,       -- our own drawing widget (a view module)
     }, self)
 end
 
@@ -572,26 +572,25 @@ function Guide.visualLines(text, lines)
     return visual
 end
 
---- Paint the underline under the sentence being read.
---- Uses the temporary highlight, which is never persisted.
+--- Hand the sentence's line boxes to the underliner and repaint.
+---
+--- The bars are drawn by our own view module (autowords_underline.lua), not by
+--- KOReader's temporary highlight: that mechanism is internal, gets cleared at
+--- unpredictable moments, and does not work at all on some builds (Kindle).
 function Guide:showUnderline(sentence)
-    local view = self.plugin.ui.view
-    if not view or not view.highlight then return end
     local boxes = sentence and sentence.boxes
     if not boxes or #boxes == 0 then
         self:trace("no line boxes for this sentence")
         return
     end
 
-    if self.saved_temp_drawer == nil then
-        self.saved_temp_drawer = view.highlight.temp_drawer
+    local underliner = self:ensureUnderliner()
+    if not underliner then
+        self:trace("no view module: cannot draw the underline")
+        return
     end
-    view.highlight.temp_drawer = "underscore"
 
-    local doc = self.plugin.ui.document
-    local ok, page = pcall(doc.getCurrentPage, doc)
-    if not ok or not page then page = self.page or 1 end
-    view.highlight.temp = { [page] = boxes }
+    underliner:setBars(boxes)
 
     self.last_boxes = #boxes
     self.last_text = sentence.text
@@ -601,15 +600,41 @@ function Guide:showUnderline(sentence)
     self:redraw()
 end
 
---- Remove the underline and restore the previous temporary highlight style.
-function Guide:clearUnderline()
-    local view = self.plugin.ui.view
-    if not view or not view.highlight then return end
-    if self.saved_temp_drawer ~= nil then
-        view.highlight.temp_drawer = self.saved_temp_drawer
-        self.saved_temp_drawer = nil
+--- Install the drawing widget once, as a view module.
+---
+--- ReaderView:registerViewModule() is a documented hook: whatever is registered
+--- there has paintTo() called on every repaint of the page.
+-- @treturn table|nil the underliner
+function Guide:ensureUnderliner()
+    if self.underliner then return self.underliner end
+    local view = self.plugin.ui and self.plugin.ui.view
+    if not view or not view.registerViewModule then return nil end
+
+    local ok, Underliner = pcall(require, "autowords_underline")
+    if not ok or not Underliner then
+        self:trace("cannot load the underliner: %s", tostring(Underliner))
+        return nil
     end
-    view.highlight.temp = {}
+
+    local underliner = Underliner:new{
+        color = self.plugin.guide_underline_color or "#666666",
+        thickness = self.plugin.guide_underline_thickness or 2,
+    }
+    local ok2, err = pcall(view.registerViewModule, view, "autowords_underline", underliner)
+    if not ok2 then
+        self:trace("registering the view module failed: %s", tostring(err))
+        return nil
+    end
+    self.underliner = underliner
+    self:trace("underline is drawn by our own view module")
+    return underliner
+end
+
+--- Remove the underline.
+function Guide:clearUnderline()
+    if self.underliner then
+        self.underliner:clear()
+    end
     self:redraw()
 end
 
@@ -811,20 +836,17 @@ function Guide:finish(reason)
     self.plugin:onGuideFinished(reason)
 end
 
---- Called when the document/page changed from the outside: KOReader clears
---- highlight.temp on every page/pos update, so the underline may have to be
---- redrawn.
+--- Called when the document/page changed from the outside.
 ---
---- It is skipped when our highlight is still in place.  Redrawing costs a screen
---- refresh, on e-ink the expensive part of this mode, and the same sentence was
---- being drawn two or three times in a row because several events fire for one
---- position change.
+--- With our own view module this only has to repaint when the sentence actually
+--- changed: the bars are drawn again on every repaint by ReaderView, so they do
+--- not disappear the way the temporary highlight used to.  Repainting anyway
+--- costs a screen refresh, on e-ink the expensive part of this mode.
 function Guide:refresh()
     if not self:isActive() then return end
     if not self.segment then return end
-    local view = self.plugin.ui.view
-    local temp = view and view.highlight and view.highlight.temp
-    if temp and next(temp) ~= nil then
+    local underliner = self.underliner
+    if underliner and underliner:hasBars() then
         return -- still on screen, nothing to do
     end
     self:showUnderline(self.segment)
